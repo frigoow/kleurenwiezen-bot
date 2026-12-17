@@ -7,6 +7,7 @@
 //   ./build/kw_duel --a rule --b random --deals 400 --threads 4
 
 #include "agents/rule_agent.h"
+#include "agents/search_agent.h"
 #include "cardbot/agents.h"
 #include "cardbot/bidding.h"
 #include "cardbot/eval.h"
@@ -44,7 +45,25 @@ cardbot::Agent<kw::KwGame> makeAgent(const std::string& spec, unsigned inner_thr
             },
             kw::ruleBidderAgent(), cardbot::rolloutAgent<kw::KwGame>(kw::ruleAgent(), o));
     }
-    std::fprintf(stderr, "Unknown agent spec: %s (expected random | rule | ismcts:N | rollout:W)\n", spec.c_str());
+    if (spec.rfind("hybrid:", 0) == 0) {
+        // hybrid:<level>[:<model_dir>]
+        std::string rest = spec.substr(7);
+        int lvl = 1;
+        std::string mdir;
+        const auto pos = rest.find(':');
+        if (pos == std::string::npos) {
+            lvl = std::atoi(rest.c_str());
+        } else {
+            lvl = std::atoi(rest.substr(0, pos).c_str());
+            mdir = rest.substr(pos + 1);
+        }
+        auto bundle = std::make_shared<kw::ModelBundle>();
+        if (!mdir.empty()) bundle->loadFromDir(mdir);
+        kw::HybridEngine eng(bundle);
+        return eng.makeAgent(kw::SearchOptions::level(lvl, inner_threads));
+    }
+    std::fprintf(stderr, "Unknown agent spec: %s (expected random | rule | ismcts:N | rollout:W | hybrid:L[:dir])\n",
+                 spec.c_str());
     std::exit(1);
 }
 
