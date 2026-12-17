@@ -189,6 +189,24 @@ int kw_view(const KwSession* game, int seat, char* buf, int cap) {
        << obs.trick_cards[3] << "],";
     os << "\"trick_seats\":[" << obs.trick_seats[0] << "," << obs.trick_seats[1] << "," << obs.trick_seats[2] << ","
        << obs.trick_seats[3] << "],";
+    os << "\"trick_idx\":" << obs.trick_idx << ",";
+    os << "\"trick_len\":" << obs.trick_len << ",";
+    os << "\"highest_kind\":" << int(game->deal.highest_kind) << ",";
+    os << "\"highest_level\":" << game->deal.highest_level << ",";
+    os << "\"highest_suit\":" << game->deal.highest_suit << ",";
+    os << "\"bid_history\":[";
+    for (std::size_t i = 0; i < obs.bid_history.size(); ++i) {
+        if (i) os << ",";
+        os << "{\"s\":" << obs.bid_history[i].seat << ",\"a\":" << obs.bid_history[i].action
+           << ",\"l\":" << obs.bid_history[i].level << "}";
+    }
+    os << "],";
+    os << "\"play_history\":[";
+    for (std::size_t i = 0; i < obs.play_history.size(); ++i) {
+        if (i) os << ",";
+        os << "{\"s\":" << obs.play_history[i].seat << ",\"c\":" << obs.play_history[i].card << "}";
+    }
+    os << "],";
     os << "\"legal\":[";
     if (seat == obs.to_move) {
         for (std::size_t i = 0; i < legal.size(); ++i) {

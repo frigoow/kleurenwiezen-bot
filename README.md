@@ -58,6 +58,21 @@ PYTHONPATH=build:python:cardbot-framework/python python -m kw.train_dmc --family
   --bid-model checkpoints/kw_bid.bin --resume-q checkpoints/kw_trump2v2_q.pt --lr 1e-4 --out-dir checkpoints
 ```
 
+### Desktop & Android App (Kotlin Multiplatform + `:platform` + JNI)
+
+```bash
+cd app
+
+# Run desktop app (builds kw_mobile JNI library automatically via CMake)
+./build.sh -Pmanille.skipAndroidApp=true :kw-desktop:run
+
+# Run JNI engine tests + offscreen Compose/Skia render tests
+./build.sh -Pmanille.skipAndroidApp=true :kw:desktopTest :kw-desktop:test
+
+# Build Android debug APK (requires Android SDK & NDK)
+./build.sh assembleDebug
+```
+
 ## License
 
 Apache-2.0. See [LICENSE](LICENSE).
