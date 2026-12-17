@@ -46,10 +46,12 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
 
     private var saves = SaveStore(storage, profileStore.activeId)
     private var statsStore = StatsStore(storage, profileStore.activeId, platform.epochMillis)
+    private var recentDealsStore = KwRecentDealsStore(storage, profileStore.activeId)
     private val worker = Worker()
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private var director: Job? = null
     private var hintJob: Job? = null
+    private var reactionJob: Job? = null
     private var game: KwGame? = null
     private var recordedDeal = -1
     private val rng = Random(platform.epochMillis())
@@ -64,6 +66,9 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
     var lastTrickCards by mutableStateOf<List<Int>>(emptyList()); private set
     var lastTrickSeats by mutableStateOf<List<Int>>(emptyList()); private set
     var bubbles by mutableStateOf<Map<Int, SeatBubble>>(emptyMap()); private set
+    var reactions by mutableStateOf<Map<Int, String>>(emptyMap()); private set
+    var cheers by mutableStateOf(0); private set
+    var sessionRows by mutableStateOf<List<SessionDealRow>>(emptyList()); private set
     var legal by mutableStateOf<List<Int>>(emptyList()); private set
     var asking by mutableStateOf<KwPhase?>(null); private set
     var dealOver by mutableStateOf(false); private set
@@ -79,10 +84,12 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
 
     // ---- profile & settings
     var stats by mutableStateOf(statsStore.load()); private set
+    var recentDeals by mutableStateOf(recentDealsStore.load()); private set
     var profiles by mutableStateOf(profileStore.profiles); private set
     var profileName by mutableStateOf(profileStore.active.name); private set
     var activeProfileId by mutableStateOf(profileStore.activeId); private set
     var fourColor by mutableStateOf(profileStore.fourColor); private set
+    var smileys by mutableStateOf(profileStore.smileys); private set
     var animations by mutableStateOf(profileStore.animations); private set
     var theme by mutableStateOf(themeById(profileStore.theme)); private set
     var level by mutableStateOf(profileStore.botSetting.coerceIn(0, KW_BOT_LEVELS - 1)); private set
@@ -94,7 +101,9 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
     private fun reloadProfile() {
         saves = SaveStore(storage, profileStore.activeId)
         statsStore = StatsStore(storage, profileStore.activeId, platform.epochMillis)
+        recentDealsStore = KwRecentDealsStore(storage, profileStore.activeId)
         stats = statsStore.load()
+        recentDeals = recentDealsStore.load()
         savedGame = readSaveSummary()
         profiles = profileStore.profiles
         profileName = profileStore.active.name
@@ -104,8 +113,20 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
     fun selectProfile(id: String) { lobby(); profileStore.select(id); reloadProfile() }
     fun createProfile(name: String) { lobby(); profileStore.create(name); reloadProfile() }
     fun renameProfile(id: String, name: String) { profileStore.rename(id, name); reloadProfile() }
-    fun deleteProfile(id: String) { lobby(); profileStore.delete(id); reloadProfile() }
+    fun deleteProfile(id: String) {
+        lobby()
+        storage.delete(KwRecentDealsStore.fileName(id))
+        profileStore.delete(id)
+        reloadProfile()
+    }
+    fun resetStats() {
+        storage.delete("stats_${profileStore.activeId}.json")
+        recentDealsStore.clear()
+        stats = statsStore.load()
+        recentDeals = emptyList()
+    }
     fun setFourColorDeck(on: Boolean) { profileStore.setFourColor(on); fourColor = on }
+    fun setSmileysEnabled(on: Boolean) { profileStore.setSmileys(on); smileys = on; if (!on) reactions = emptyMap() }
     fun setAnimationsEnabled(on: Boolean) { profileStore.setAnimations(on); animations = on }
     fun chooseTheme(id: String) { profileStore.setTheme(id); theme = themeById(id) }
     fun setBotLevel(lvl: Int) { val c = lvl.coerceIn(0, KW_BOT_LEVELS - 1); profileStore.setBotSetting(c); level = c }
@@ -135,6 +156,8 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
         lastTrickCards = emptyList()
         lastTrickSeats = emptyList()
         bubbles = emptyMap()
+        reactions = emptyMap()
+        sessionRows = emptyList()
         clearHints()
         syncView(clearBubbles = true)
         saveCurrent()
@@ -187,6 +210,7 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
         lastTrickCards = emptyList()
         lastTrickSeats = emptyList()
         bubbles = emptyMap()
+        reactions = emptyMap()
         syncView(clearBubbles = true)
         saveCurrent()
         drive()
@@ -295,17 +319,50 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
     private fun recordFinishedDeal(v: KwView) {
         if (v.dealIndex == recordedDeal) return
         recordedDeal = v.dealIndex
+        stats = statsStore.update { c -> recordKwDealStats(c, v, level) }
+        makeDealRecord(v, level, platform.epochMillis() / 1000L)?.let { rec ->
+            recentDeals = recentDealsStore.append(rec)
+        }
         if (v.contract.kind != KwContractKind.NONE) {
+            sessionRows = sessionRows + SessionDealRow(
+                dealNo = v.dealsPlayed,
+                contractLabel = v.contract.displayLabel(),
+                dealScores = v.dealScores,
+                totalScores = v.totalScores,
+            )
             val myPts = v.dealScores.getOrElse(0) { 0 }
-            stats = statsStore.update { c ->
-                c.add("deals")
-                if (myPts > 0) c.add("deals_won") else if (myPts < 0) c.add("deals_lost")
-                c.add("net_points", myPts)
-                c.max("best_deal", myPts)
-            }
+            val notableWin = myPts > 0 && (
+                v.contract.kind == KwContractKind.TROEL ||
+                    v.contract.kind == KwContractKind.ABONDANCE ||
+                    v.contract.kind == KwContractKind.SOLO_SLAM ||
+                    v.contract.kind.isNegative ||
+                    myPts >= 20
+                )
+            if (notableWin) cheers++
+            triggerDealEndReactions(v)
         }
         if (v.sessionFinished) saves.clear() else saveCurrent()
         savedGame = readSaveSummary()
+    }
+
+    private fun triggerDealEndReactions(v: KwView) {
+        if (!smileys) return
+        val map = mutableMapOf<Int, String>()
+        for (s in 1..3) {
+            val sc = v.dealScores.getOrElse(s) { 0 }
+            if (sc >= 16) {
+                map[s] = tr("Cheers! 🍺", "Schol! 🍺")
+            } else if (sc <= -16) {
+                map[s] = tr("Ouch! 😬", "Oei! 😬")
+            }
+        }
+        if (map.isEmpty()) return
+        reactions = map
+        reactionJob?.cancel()
+        reactionJob = scope.launch {
+            delay(2400L)
+            reactions = emptyMap()
+        }
     }
 
     private fun syncView(clearBubbles: Boolean) {
@@ -403,6 +460,7 @@ class KwController(private val platform: KwPlatform) : AutoCloseable {
     override fun close() {
         stopDirector()
         clearHints()
+        reactionJob?.cancel()
         closeGame()
         scope.cancel()
     }

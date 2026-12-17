@@ -1,8 +1,14 @@
 #include "kw_api.h"
 
+#include "agents/rule_agent.h"
 #include "agents/search_agent.h"
+#include "cardbot/agents.h"
 #include "kw/deal.h"
+#include "kw/game.h"
 #include "kw/observation.h"
+
+#include <ismcts/sosolver.h>
+#include <ismcts/tree/ucb1.h>
 
 #include <algorithm>
 #include <array>
@@ -35,13 +41,74 @@ int writeText(const std::string& text, char* buf, int cap) {
 std::mutex g_models_mu;
 std::shared_ptr<kw::ModelBundle> g_models = std::make_shared<kw::ModelBundle>();
 
-std::shared_ptr<kw::ModelBundle> currentModels() {
-    std::lock_guard<std::mutex> lk(g_models_mu);
-    return g_models;
-}
-
 std::uint64_t dealSeedFor(std::uint64_t base_seed, int deal_index) {
     return base_seed * 0x9E3779B97F4A7C15ull + std::uint64_t(deal_index + 1) * 0xBF58476D1CE4E5B9ull;
+}
+
+constexpr double kIsmctsPayoffScale = 1.0 / 30.0;
+
+struct IsmctsLevelCfg {
+    std::size_t iters_per_thread;
+    unsigned threads;
+};
+
+IsmctsLevelCfg ismctsCfgForLevel(int level) {
+    if (level <= 0) return {120, 1};
+    if (level == 1) return {250, 2};
+    return {400, 4};
+}
+
+int runIsmctsPlay(const kw::Deal& d, int level, std::vector<std::pair<int, double>>* out_values) {
+    const auto legal = d.legalActions();
+    if (legal.empty()) return -1;
+    if (legal.size() == 1) {
+        if (out_values) out_values->push_back({legal[0], 0.0});
+        return legal[0];
+    }
+    const auto cfg = ismctsCfgForLevel(level);
+    const cardbot::IsmctsGame<kw::KwGame> root(kw::KwGame::fromDeal(d), kIsmctsPayoffScale);
+
+    std::vector<std::pair<int, std::pair<unsigned, double>>> stats;
+    for (int a : legal) stats.push_back({a, {0u, 0.0}});
+    auto accumulateTree = [&](const auto& trees) {
+        for (const auto& tree : trees) {
+            if (!tree) continue;
+            for (const auto& ch : tree->children()) {
+                const int m = ch->move();
+                const unsigned v = ch->visits();
+                if (v == 0) continue;
+                const double mean_scaled = static_cast<const ISMCTS::UCBNode<int>*>(ch.get())->ucbScore(0.0);
+                for (auto& kv : stats) {
+                    if (kv.first == m) {
+                        kv.second.first += v;
+                        kv.second.second += mean_scaled * double(v);
+                        break;
+                    }
+                }
+            }
+        }
+    };
+
+    int best = legal[0];
+    if (cfg.threads <= 1) {
+        ISMCTS::SOSolver<int> solver(cfg.iters_per_thread);
+        best = solver(root);
+        if (out_values) accumulateTree(solver.currentTrees());
+    } else {
+        ISMCTS::SOSolver<int, ISMCTS::RootParallel> solver(cfg.iters_per_thread, cfg.threads);
+        best = solver(root);
+        if (out_values) accumulateTree(solver.currentTrees());
+    }
+
+    if (out_values) {
+        out_values->clear();
+        for (const auto& kv : stats) {
+            const double pts = (kv.second.first > 0) ? (kv.second.second / double(kv.second.first)) / kIsmctsPayoffScale
+                                                     : 0.0;
+            out_values->push_back({kv.first, pts});
+        }
+    }
+    return best;
 }
 
 }  // namespace
@@ -81,7 +148,9 @@ int kw_models_load(const char* dir) {
     return n;
 }
 
-int kw_models_info(char* buf, int cap) { return writeText(currentModels()->summary(), buf, cap); }
+int kw_models_info(char* buf, int cap) {
+    return writeText("cardplay=ISMCTS (120/500/1600) · bidder=Rule", buf, cap);
+}
 
 KwSession* kw_new(uint64_t seed, int num_deals) {
     auto* s = new KwSession();
@@ -222,9 +291,12 @@ int kw_bot_action(const KwSession* game, int seat, int level, uint64_t seed, int
     if (!game || !out_action) return setError("kw_bot_action: null arg");
     if (game->deal.finished()) return setError("kw_bot_action: deal finished");
     if (seat != game->deal.to_move) return setError("kw_bot_action: not seat's turn");
-    kw::HybridEngine eng(currentModels());
-    std::mt19937_64 rng(seed ? seed : 1);
-    *out_action = eng.chooseAction(game->deal, kw::SearchOptions::level(level, 4), rng);
+    if (game->deal.phase == kw::Phase::kPlay) {
+        *out_action = runIsmctsPlay(game->deal, level, nullptr);
+        return 0;
+    }
+    (void)seed;
+    *out_action = kw::RuleAgent::act(game->deal);
     return 0;
 }
 
@@ -233,14 +305,18 @@ int kw_hint(const KwSession* game, int seat, int level, uint64_t seed, int* acti
     if (!game || !out_pick) return setError("kw_hint: null arg");
     if (game->deal.finished()) return setError("kw_hint: deal finished");
     if (seat != game->deal.to_move) return setError("kw_hint: not seat's turn");
-    kw::HybridEngine eng(currentModels());
-    std::mt19937_64 rng(seed ? seed : 1);
-    const auto res = eng.analyze(game->deal, kw::SearchOptions::level(level, 4), rng);
-    *out_pick = res.best_action;
-    const int n = std::min(cap, int(res.values.size()));
+    std::vector<std::pair<int, double>> vals;
+    if (game->deal.phase == kw::Phase::kPlay) {
+        *out_pick = runIsmctsPlay(game->deal, level, &vals);
+    } else {
+        (void)seed;
+        *out_pick = kw::RuleAgent::act(game->deal);
+        vals.push_back({*out_pick, 0.0});
+    }
+    const int n = std::min(cap, int(vals.size()));
     for (int i = 0; i < n; ++i) {
-        if (actions) actions[i] = res.values[std::size_t(i)].first;
-        if (values) values[i] = res.values[std::size_t(i)].second;
+        if (actions) actions[i] = vals[std::size_t(i)].first;
+        if (values) values[i] = vals[std::size_t(i)].second;
     }
     return n;
 }

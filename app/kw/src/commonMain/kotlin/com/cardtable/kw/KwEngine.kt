@@ -120,6 +120,12 @@ data class KwContract(
     }
 }
 
+/** Bilingual label for a standing bid during the auction (before contract is finalized). */
+fun standingBidLabel(kind: KwContractKind, level: Int, suit: Int): String {
+    if (kind == KwContractKind.NONE) return tr("Bidding", "Bieden")
+    return KwContract(kind, level, suit, -1, -1, 0, "").displayLabel()
+}
+
 data class KwBidEvent(val seat: Int, val action: Int, val level: Int)
 data class KwPlayEvent(val seat: Int, val card: Int)
 

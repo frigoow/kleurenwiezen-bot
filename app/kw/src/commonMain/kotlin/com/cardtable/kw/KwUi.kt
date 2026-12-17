@@ -1,9 +1,7 @@
 package com.cardtable.kw
 
 import androidx.compose.foundation.BorderStroke
-import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -23,7 +21,6 @@ import androidx.compose.foundation.layout.systemBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -31,6 +28,7 @@ import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -54,6 +52,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
+import com.cardtable.platform.AnimatedReactionBubble
 import com.cardtable.platform.CardBack
 import com.cardtable.platform.CardFace
 import com.cardtable.platform.Chip
@@ -74,8 +73,6 @@ import com.cardtable.platform.Overlay
 import com.cardtable.platform.Panel
 import com.cardtable.platform.ProfileDialog
 import com.cardtable.platform.SpeechBubble
-import com.cardtable.platform.StatLine
-import com.cardtable.platform.StatSection
 import com.cardtable.platform.TableDecor
 import com.cardtable.platform.Tail
 import com.cardtable.platform.ThemePicker
@@ -90,10 +87,20 @@ private val NegativeRed = Color(0xFFE07A6E)
 private val PartnerTeal = Color(0xFF6DD6C8)
 
 @Composable
-fun KwRoot(platform: KwPlatform, onController: (KwController) -> Unit = {}) {
+fun KwRoot(
+    platform: KwPlatform,
+    onController: (KwController) -> Unit = {},
+    initialOverlay: String? = null,
+    initialScoreSheet: Boolean = false,
+) {
     MaterialTheme {
         val controller = remember { KwController(platform).also(onController) }
         DisposableEffect(controller) { onDispose { controller.close() } }
+        var overlayScreen by remember { mutableStateOf(initialOverlay) }
+        var scoreSheetOpen by remember { mutableStateOf(initialScoreSheet) }
+        var scoreSheetInitialTab by remember { mutableStateOf(0) }
+        val english = controller.english // read here so language switches recompose every screen
+
         val d = LocalDensity.current
         CompositionLocalProvider(
             LocalDensity provides Density(d.density, d.fontScale.coerceAtMost(1.15f)),
@@ -101,10 +108,72 @@ fun KwRoot(platform: KwPlatform, onController: (KwController) -> Unit = {}) {
             LocalDeck provides KwDeck,
         ) {
             Box(Modifier.fillMaxSize().tableBackdrop().systemBarsPadding()) {
-                if (controller.inGame) {
-                    GameScreen(controller)
-                } else {
-                    LobbyScreen(controller)
+                when {
+                    overlayScreen == "rules" -> KwRulesScreen(
+                        english = english,
+                        onToggleLanguage = { controller.setEnglishLanguage(!english) },
+                        onOpenScoreSheet = { scoreSheetInitialTab = 0; scoreSheetOpen = true },
+                        onStartTutorial = { overlayScreen = "tutorial" },
+                        onBack = { overlayScreen = null },
+                    )
+                    overlayScreen == "tutorial" -> KwTutorialScreen(
+                        fourColor = controller.fourColor,
+                        english = english,
+                        onToggleLanguage = { controller.setEnglishLanguage(!english) },
+                        onOpenScoreSheet = { scoreSheetInitialTab = 0; scoreSheetOpen = true },
+                        onStartGame = { overlayScreen = null; controller.start(numDeals = 0) },
+                        onBack = { overlayScreen = null },
+                    )
+                    overlayScreen == "stats" -> KwStatsScreen(
+                        profileName = controller.profileName,
+                        stats = controller.stats,
+                        recentDeals = controller.recentDeals,
+                        english = english,
+                        onToggleLanguage = { controller.setEnglishLanguage(!english) },
+                        onReset = controller::resetStats,
+                        onBack = { overlayScreen = null },
+                    )
+                    controller.inGame -> GameScreen(
+                        c = controller,
+                        onOpenScoreSheet = { tab -> scoreSheetInitialTab = tab; scoreSheetOpen = true },
+                        onOpenRules = { overlayScreen = "rules" },
+                        onOpenTutorial = { overlayScreen = "tutorial" },
+                    )
+                    else -> LobbyScreen(
+                        c = controller,
+                        onOpenStats = { overlayScreen = "stats" },
+                        onOpenRules = { overlayScreen = "rules" },
+                        onOpenTutorial = { overlayScreen = "tutorial" },
+                        onOpenScoreSheet = { scoreSheetInitialTab = 0; scoreSheetOpen = true },
+                    )
+                }
+
+                if (scoreSheetOpen) {
+                    val v = if (controller.inGame) controller.view else null
+                    val liveKind = when {
+                        v == null -> KwContractKind.NONE
+                        v.contract.kind != KwContractKind.NONE -> v.contract.kind
+                        else -> v.highestKind
+                    }
+                    val liveLevel = when {
+                        v == null -> 0
+                        v.contract.kind != KwContractKind.NONE -> v.contract.level
+                        else -> v.highestLevel
+                    }
+                    val liveSuit = when {
+                        v == null -> 4
+                        v.contract.kind != KwContractKind.NONE -> v.contract.suit
+                        else -> v.highestSuit
+                    }
+                    ScoreSheetOverlay(
+                        currentKind = liveKind,
+                        currentLevel = liveLevel,
+                        currentSuit = liveSuit,
+                        seatNames = (0..3).map { controller.seatName(it) },
+                        sessionRows = controller.sessionRows,
+                        initialTab = scoreSheetInitialTab,
+                        onDismiss = { scoreSheetOpen = false },
+                    )
                 }
             }
         }
@@ -113,11 +182,18 @@ fun KwRoot(platform: KwPlatform, onController: (KwController) -> Unit = {}) {
 
 // ---------------------------------------------------------------- lobby ----
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun LobbyScreen(c: KwController) {
+private fun LobbyScreen(
+    c: KwController,
+    onOpenStats: () -> Unit,
+    onOpenRules: () -> Unit,
+    onOpenTutorial: () -> Unit,
+    onOpenScoreSheet: () -> Unit,
+) {
     var profileDialog by remember { mutableStateOf(false) }
     Column(
-        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 20.dp),
+        Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 18.dp, vertical = 18.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         Text(
@@ -133,7 +209,7 @@ private fun LobbyScreen(c: KwController) {
             color = InkDim,
             fontSize = 12.sp,
         )
-        Spacer(Modifier.height(16.dp))
+        Spacer(Modifier.height(14.dp))
 
         // Profile selector
         LobbyCard(
@@ -164,7 +240,7 @@ private fun LobbyScreen(c: KwController) {
             )
         }
 
-        Spacer(Modifier.height(14.dp))
+        Spacer(Modifier.height(12.dp))
         Row(
             Modifier.widthIn(max = 480.dp).fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(10.dp),
@@ -183,10 +259,21 @@ private fun LobbyScreen(c: KwController) {
             )
         }
 
-        Spacer(Modifier.height(16.dp))
-        // Bot strength
+        // Quick Kleurenwiezen guide & reference shortcuts
+        Spacer(Modifier.height(12.dp))
+        Row(
+            Modifier.widthIn(max = 480.dp).fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            QuickLinkButton(tr("Tutorial", "Uitleg"), Modifier.weight(1f), onOpenTutorial)
+            QuickLinkButton(tr("Rules", "Spelregels"), Modifier.weight(1f), onOpenRules)
+            QuickLinkButton(tr("Score Sheet", "Punten"), Modifier.weight(1f), onOpenScoreSheet)
+        }
+
+        Spacer(Modifier.height(14.dp))
+        // Bot strength (ISMCTS cardplayer)
         Column(Modifier.widthIn(max = 480.dp).fillMaxWidth()) {
-            Text(tr("Bot strength", "Sterkte bots"), color = Ink, fontSize = 13.sp)
+            Text(tr("Bot strength (ISMCTS)", "Sterkte bots (ISMCTS)"), color = Ink, fontSize = 13.sp)
             Spacer(Modifier.height(6.dp))
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 val labels = listOf(
@@ -203,27 +290,43 @@ private fun LobbyScreen(c: KwController) {
         Spacer(Modifier.height(14.dp))
         ThemePicker(selectedId = c.theme.id, choose = c::chooseTheme)
 
-        Spacer(Modifier.height(14.dp))
-        Row(
+        Spacer(Modifier.height(12.dp))
+        // Language & table options
+        FlowRow(
             Modifier.widthIn(max = 480.dp).fillMaxWidth(),
             horizontalArrangement = Arrangement.spacedBy(8.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            verticalArrangement = Arrangement.spacedBy(8.dp),
         ) {
             ChoiceChip("Nederlands", selected = !c.english, onClick = { c.setEnglishLanguage(false) })
             ChoiceChip("English", selected = c.english, onClick = { c.setEnglishLanguage(true) })
+            ChoiceChip(
+                tr("4-color deck", "4-kleuren"),
+                selected = c.fourColor,
+                onClick = { c.setFourColorDeck(!c.fourColor) },
+            )
+            ChoiceChip(
+                tr("Reactions", "Reacties"),
+                selected = c.smileys,
+                onClick = { c.setSmileysEnabled(!c.smileys) },
+            )
         }
 
-        if (c.stats["deals"] > 0) {
-            StatSection(tr("Statistics", "Statistieken")) {
-                StatLine(tr("Deals played", "Gespeelde deeltjes"), "${c.stats["deals"]}")
-                StatLine(tr("Deals won", "Gewonnen deeltjes"), "${c.stats["deals_won"]}", c.stats.rate("deals_won", "deals"))
-                StatLine(tr("Net score", "Netto punten"), signedInt(c.stats["net_points"]))
-                StatLine(tr("Best deal", "Beste spel"), signedInt(c.stats["best_deal"]))
-            }
-        }
+        Spacer(Modifier.height(14.dp))
+        KwStatsSummary(
+            stats = c.stats,
+            recentDeals = c.recentDeals,
+            onOpenFull = onOpenStats,
+        )
 
-        Spacer(Modifier.height(12.dp))
-        Text(c.modelsInfo, color = InkDim.copy(alpha = 0.6f), fontSize = 10.sp)
+        Spacer(Modifier.height(10.dp))
+        Text(
+            tr(
+                "Card play: ISMCTS (120 / 500 / 1600) · Bidding: Rule",
+                "Kaartspel: ISMCTS (120 / 500 / 1600) · Bieden: Basis",
+            ),
+            color = InkDim.copy(alpha = 0.6f),
+            fontSize = 10.sp,
+        )
     }
 
     if (profileDialog) {
@@ -239,37 +342,107 @@ private fun LobbyScreen(c: KwController) {
     }
 }
 
+@Composable
+private fun QuickLinkButton(label: String, modifier: Modifier, onClick: () -> Unit) = Surface(
+    modifier = modifier.clickable(onClick = onClick),
+    shape = RoundedCornerShape(12.dp),
+    color = Panel,
+    border = BorderStroke(1.dp, Gold.copy(alpha = 0.45f)),
+) {
+    Text(
+        label,
+        color = GoldBright,
+        fontSize = 12.sp,
+        fontWeight = FontWeight.Bold,
+        textAlign = TextAlign.Center,
+        maxLines = 1,
+        modifier = Modifier.padding(horizontal = 8.dp, vertical = 10.dp),
+    )
+}
+
 // ---------------------------------------------------------------- table ----
 
 @Composable
-private fun GameScreen(c: KwController) {
+private fun GameScreen(
+    c: KwController,
+    onOpenScoreSheet: (Int) -> Unit,
+    onOpenRules: () -> Unit,
+    onOpenTutorial: () -> Unit,
+) {
     val v = c.view ?: return
     var menuOpen by remember { mutableStateOf(false) }
     var lastTrickDialog by remember { mutableStateOf(false) }
+    var auctionLogDialog by remember { mutableStateOf(false) }
 
     Column(Modifier.fillMaxSize()) {
-        // Top HUD bar: navigation, contract badge, 4-player scores, hint & menu
+        // Top HUD bar: navigation, clickable contract/bid log, 1-tap Score Sheet shortcut, hint & menu
         TopBar(
             c = c,
             v = v,
             onMenu = { menuOpen = true },
             onLastTrick = { lastTrickDialog = true },
+            onAuctionLog = { auctionLogDialog = true },
+            onScoreSheet = { onOpenScoreSheet(0) },
             menuContent = {
                 DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
                     DropdownMenuItem(
-                        text = { Text(tr(if (c.showOpenCards) "Hide open cards" else "Show open cards",
-                            if (c.showOpenCards) "Verberg open kaarten" else "Toon open kaarten")) },
+                        text = { Text(tr("Score Sheet & Ladder", "Puntenrooster & Scoreblad")) },
+                        onClick = { onOpenScoreSheet(0); menuOpen = false },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("Auction Log", "Biedverloop")) },
+                        onClick = { auctionLogDialog = true; menuOpen = false },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("Rules", "Spelregels")) },
+                        onClick = { onOpenRules(); menuOpen = false },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(tr("Interactive Tutorial", "Interactieve Uitleg")) },
+                        onClick = { onOpenTutorial(); menuOpen = false },
+                    )
+                    HorizontalDivider()
+                    DropdownMenuItem(
+                        text = {
+                            Text(tr(
+                                if (c.fourColor) "2-color deck" else "4-color deck",
+                                if (c.fourColor) "2-kleuren spel" else "4-kleuren spel",
+                            ))
+                        },
+                        onClick = { c.setFourColorDeck(!c.fourColor); menuOpen = false },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(tr(
+                                if (c.smileys) "Mute reactions" else "Enable reactions",
+                                if (c.smileys) "Verberg reacties" else "Toon reacties",
+                            ))
+                        },
+                        onClick = { c.setSmileysEnabled(!c.smileys); menuOpen = false },
+                    )
+                    DropdownMenuItem(
+                        text = {
+                            Text(tr(
+                                if (c.showOpenCards) "Hide open cards" else "Show open cards",
+                                if (c.showOpenCards) "Verberg open kaarten" else "Toon open kaarten",
+                            ))
+                        },
                         onClick = { c.toggleOpenCards(); menuOpen = false },
                     )
                     DropdownMenuItem(
-                        text = { Text(tr(if (c.animations) "Disable delays" else "Enable delays",
-                            if (c.animations) "Sneller spelen" else "Rustiger tempo")) },
+                        text = {
+                            Text(tr(
+                                if (c.animations) "Faster pace" else "Normal pace",
+                                if (c.animations) "Sneller spelen" else "Rustiger tempo",
+                            ))
+                        },
                         onClick = { c.setAnimationsEnabled(!c.animations); menuOpen = false },
                     )
                     DropdownMenuItem(
                         text = { Text(if (c.english) "Nederlands" else "English") },
                         onClick = { c.setEnglishLanguage(!c.english); menuOpen = false },
                     )
+                    HorizontalDivider()
                     DropdownMenuItem(
                         text = { Text(tr("New deal", "Nieuw spel")) },
                         onClick = { c.start(v.targetDeals); menuOpen = false },
@@ -285,7 +458,7 @@ private fun GameScreen(c: KwController) {
         // Felt table with 4 seats, open misere racks, trick cards, and auction prompt
         Box(Modifier.weight(1f).fillMaxWidth().padding(horizontal = 6.dp, vertical = 2.dp)) {
             FeltTable(Modifier.fillMaxSize()) {
-                if (c.theme.style == "cafe") TableDecor(cheers = 0)
+                if (c.theme.style == "cafe") TableDecor(cheers = c.cheers)
 
                 val w = maxWidth
                 val h = maxHeight
@@ -335,7 +508,6 @@ private fun GameScreen(c: KwController) {
                         modifier = Modifier.align(Alignment.Center),
                     )
                 } else {
-                    // Subtle status pill in center
                     Surface(
                         modifier = Modifier.align(Alignment.Center),
                         shape = RoundedCornerShape(14.dp),
@@ -352,16 +524,16 @@ private fun GameScreen(c: KwController) {
                     }
                 }
 
-                // South (you) auction bubble or dealer pill at bottom edge of table
+                // South (you) status chips: dealer pill, role, live trick-target progress, auction bubble
                 Row(
                     Modifier.align(Alignment.BottomCenter).padding(bottom = 6.dp),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (v.dealer == 0) DealerPill()
                     seatRoleLabel(v, 0)?.let { (lbl, col) -> Chip(lbl, col) }
                     if (v.phase == KwPhase.PLAY) {
-                        Chip(tr("${v.tricksWon.getOrElse(0) { 0 }} trk", "${v.tricksWon.getOrElse(0) { 0 }} sl"), GoldBright)
+                        trickTargetChip(v)?.let { (lbl, col) -> Chip(lbl, col) }
                     }
                     c.bubbles[0]?.let { b ->
                         SpeechBubble(b.text, b.suit?.let { suitTint(engineSuit(it)) } ?: Wood, tail = null)
@@ -371,7 +543,11 @@ private fun GameScreen(c: KwController) {
 
             // Deal finished overlay
             if (c.dealOver) {
-                DealResultOverlay(c, v)
+                DealResultOverlay(
+                    c = c,
+                    v = v,
+                    onOpenScorepad = { onOpenScoreSheet(1) },
+                )
             }
         }
 
@@ -396,6 +572,14 @@ private fun GameScreen(c: KwController) {
 
         // Human 13-card hand bar
         PlayerHandBar(c, v)
+    }
+
+    if (auctionLogDialog) {
+        AuctionHistoryDialog(
+            v = v,
+            seatName = c::seatName,
+            onDismiss = { auctionLogDialog = false },
+        )
     }
 
     if (lastTrickDialog && c.lastTrickCards.isNotEmpty()) {
@@ -424,32 +608,47 @@ private fun TopBar(
     v: KwView,
     onMenu: () -> Unit,
     onLastTrick: () -> Unit,
+    onAuctionLog: () -> Unit,
+    onScoreSheet: () -> Unit,
     menuContent: @Composable () -> Unit,
 ) {
     Surface(
         Modifier.fillMaxWidth(),
-        color = Color.Black.copy(alpha = 0.40f),
+        color = Color.Black.copy(alpha = 0.42f),
         border = BorderStroke(0.5.dp, Gold.copy(alpha = 0.35f)),
     ) {
         Column(Modifier.padding(horizontal = 8.dp, vertical = 4.dp)) {
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
-                TextButton(onClick = c::lobby, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                TextButton(onClick = c::lobby, contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp)) {
                     Text("‹ " + tr("Lobby", "Lobby"), color = GoldBright, fontSize = 12.sp, fontWeight = FontWeight.Bold)
                 }
-                Spacer(Modifier.width(4.dp))
-                // Contract or standing bid chip
+                Spacer(Modifier.width(3.dp))
+                // Clickable Contract / Standing Bid chip -> opens Auction Log
                 val headerContract = when {
                     v.contract.kind != KwContractKind.NONE -> v.contract.displayLabel()
-                    v.highestKind != KwContractKind.NONE -> {
-                        val sym = engineSuit(v.highestSuit)?.let { " ${suitSymbolLabel(it)}" } ?: ""
-                        "${v.highestKind.name.lowercase().replace('_', ' ')} ${if (v.highestLevel > 0) "${v.highestLevel}" else ""}$sym".trim()
-                    }
-                    else -> tr("Bidding", "Bieden")
+                    else -> standingBidLabel(v.highestKind, v.highestLevel, v.highestSuit)
                 }
-                Chip(headerContract, GoldBright)
+                Box(Modifier.clickable(onClick = onAuctionLog)) {
+                    Chip(headerContract, GoldBright)
+                }
                 Spacer(Modifier.weight(1f))
+                // Handy 1-tap Score Sheet overlay shortcut!
+                Surface(
+                    modifier = Modifier.clickable(onClick = onScoreSheet),
+                    shape = RoundedCornerShape(8.dp),
+                    color = Gold.copy(alpha = 0.16f),
+                    border = BorderStroke(1.dp, Gold.copy(alpha = 0.6f)),
+                ) {
+                    Text(
+                        tr("Pts", "Punten"),
+                        color = GoldBright,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp),
+                    )
+                }
                 if (c.lastTrickCards.isNotEmpty()) {
-                    TextButton(onClick = onLastTrick, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                    TextButton(onClick = onLastTrick, contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp)) {
                         Text(tr("Last", "Vorige"), color = Ink, fontSize = 11.sp)
                     }
                 }
@@ -457,7 +656,7 @@ private fun TopBar(
                     TextButton(
                         onClick = c::requestHint,
                         enabled = !c.thinkingHint,
-                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
+                        contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp),
                     ) {
                         Text(
                             if (c.thinkingHint) "…" else tr("Hint", "Tip"),
@@ -468,14 +667,20 @@ private fun TopBar(
                     }
                 }
                 Box {
-                    TextButton(onClick = onMenu, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp)) {
+                    TextButton(onClick = onMenu, contentPadding = PaddingValues(horizontal = 5.dp, vertical = 0.dp)) {
                         Text("☰", color = Ink, fontSize = 16.sp)
                     }
                     menuContent()
                 }
             }
-            // Compact 4-player cumulative zero-sum scoreboard
-            Row(Modifier.fillMaxWidth().padding(bottom = 2.dp), horizontalArrangement = Arrangement.SpaceEvenly) {
+            // Compact 4-player cumulative zero-sum scoreboard (tapping opens Scorepad)
+            Row(
+                Modifier
+                    .fillMaxWidth()
+                    .clickable(onClick = onScoreSheet)
+                    .padding(bottom = 2.dp),
+                horizontalArrangement = Arrangement.SpaceEvenly,
+            ) {
                 for (s in 0..3) {
                     val sc = v.totalScores.getOrElse(s) { 0 }
                     val col = when {
@@ -498,7 +703,51 @@ private fun TopBar(
     }
 }
 
-private fun suitSymbolLabel(s: com.cardtable.platform.Suit): String = com.cardtable.platform.suitSymbol(s)
+@Composable
+private fun trickTargetChip(v: KwView): Pair<String, Color>? {
+    val c = v.contract
+    if (c.kind == KwContractKind.NONE) return null
+    val myTricks = v.tricksWon.getOrElse(0) { 0 }
+    if (c.kind.isNegative) {
+        if (!c.isDeclarerSide(0)) {
+            return tr("$myTricks trk", "$myTricks sl") to InkDim
+        }
+        return if (c.kind == KwContractKind.PICCOLO) {
+            when {
+                myTricks == 1 -> tr("Piccolo 1/1 ✓", "Piccolo 1/1 ✓") to PositiveGreen
+                myTricks > 1 -> tr("Busted ($myTricks)", "Nat ($myTricks)") to NegativeRed
+                else -> tr("Piccolo 0/1", "Piccolo 0/1") to GoldBright
+            }
+        } else {
+            if (myTricks == 0) tr("Safe (0)", "Veilig (0)") to PositiveGreen
+            else tr("Busted ($myTricks)", "Nat ($myTricks)") to NegativeRed
+        }
+    }
+    if (c.kind == KwContractKind.ACCEPT || c.kind == KwContractKind.TROEL) {
+        val humanOnDecl = c.isDeclarerSide(0)
+        val declTricks = (0..3).filter { c.isDeclarerSide(it) }.sumOf { v.tricksWon.getOrElse(it) { 0 } }
+        val defTricks = (0..3).filter { !c.isDeclarerSide(it) }.sumOf { v.tricksWon.getOrElse(it) { 0 } }
+        return if (humanOnDecl) {
+            val col = if (declTricks >= c.level) PositiveGreen else GoldBright
+            tr("Team $declTricks/${c.level}", "Samen $declTricks/${c.level}") to col
+        } else {
+            val need = 14 - c.level
+            val col = if (defTricks >= need) PositiveGreen else GoldBright
+            tr("Def. $defTricks/$need", "Tegen $defTricks/$need") to col
+        }
+    }
+    // 1v3 Trump (Solo, Abondance, Solo Slam)
+    val declTricks = v.tricksWon.getOrElse(c.declarer) { 0 }
+    return if (c.declarer == 0) {
+        val col = if (declTricks >= c.level) PositiveGreen else GoldBright
+        tr("$declTricks/${c.level} trk", "$declTricks/${c.level} sl") to col
+    } else {
+        val defTricks = (0..3).filter { it != c.declarer }.sumOf { v.tricksWon.getOrElse(it) { 0 } }
+        val need = 14 - c.level
+        val col = if (defTricks >= need) PositiveGreen else GoldBright
+        tr("Def. $defTricks/$need", "Tegen $defTricks/$need") to col
+    }
+}
 
 @Composable
 private fun seatRoleLabel(v: KwView, seat: Int): Pair<String, Color>? {
@@ -548,6 +797,7 @@ private fun SeatArea(
     }
 
     Column(modifier, horizontalAlignment = Alignment.CenterHorizontally) {
+        AnimatedReactionBubble(c.reactions[seat])
         c.bubbles[seat]?.let { b ->
             SpeechBubble(b.text, b.suit?.let { suitTint(engineSuit(it)) } ?: Wood, tail = bubbleTail)
             Spacer(Modifier.height(4.dp))
@@ -582,16 +832,14 @@ private fun SeatArea(
         }
         Spacer(Modifier.height(3.dp))
         if (openCards.isNotEmpty()) {
-            // Exposed Open Misere (or debug open cards) rack
             val cw = if (horizontalOpenRack) 34.dp else 30.dp
             val ch = cw * 1.40f
-            val overlap = if (horizontalOpenRack) (-14).dp else (-14).dp
+            val overlap = (-14).dp
             if (horizontalOpenRack) {
                 Row(horizontalArrangement = Arrangement.spacedBy(overlap)) {
                     openCards.forEach { card -> CardFace(card, c.fourColor, Modifier, cw, ch, small = true) }
                 }
             } else {
-                // Two compact rows for left/right seats so cards don't overflow vertically
                 val mid = (openCards.size + 1) / 2
                 Column(verticalArrangement = Arrangement.spacedBy(2.dp), horizontalAlignment = Alignment.CenterHorizontally) {
                     Row(horizontalArrangement = Arrangement.spacedBy(overlap)) {
@@ -819,7 +1067,11 @@ private fun PlayerHandBar(c: KwController, v: KwView) {
 }
 
 @Composable
-private fun DealResultOverlay(c: KwController, v: KwView) {
+private fun DealResultOverlay(
+    c: KwController,
+    v: KwView,
+    onOpenScorepad: () -> Unit,
+) {
     val title = if (v.sessionFinished) tr("SESSION COMPLETE", "SESSIE AFGELOPEN") else v.contract.displayLabel().uppercase()
     val sub = if (v.contract.kind == KwContractKind.NONE) {
         tr("Everyone passed — same dealer deals again", "Rondpas — dezelfde deler deelt opnieuw")
@@ -858,7 +1110,12 @@ private fun DealResultOverlay(c: KwController, v: KwView) {
             }
         }
         Spacer(Modifier.height(14.dp))
-        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
+            if (c.sessionRows.isNotEmpty()) {
+                TextButton(onClick = onOpenScorepad) {
+                    Text(tr("Scorepad", "Scoreblad"), color = GoldBright, fontWeight = FontWeight.Bold)
+                }
+            }
             if (v.sessionFinished) {
                 Button(
                     onClick = { c.start(v.targetDeals) },
